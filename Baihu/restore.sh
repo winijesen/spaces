@@ -1,17 +1,20 @@
 
-# 设置Playwright环境 使用chrome
-# python -m pip install playwright
-# python -m playwright install-deps
-# python -m playwright install chrome
-# 弃用Playwright改用cloakbrowser
-python -m pip install cloakbrowser
-python -m cloakbrowser install
-python -m cloakbrowser info
-python -m playwright install-deps
-# 创建虚拟显示环境 如需调用export DISPLAY=:99
-Xvfb :99 -screen 0 1920x1080x24 &
+#!/bin/sh
 
-npm install pm2 -g
+# ===== [修改 1] 自动识别平台分配的端口 =====
+BAIHU_PORT="${PORT:-${BH_SERVER_PORT:-8052}}"
+BH_SERVER_PORT="$BAIHU_PORT"
+BH_SERVER_HOST="${BH_SERVER_HOST:-0.0.0.0}"
+
+export BH_SERVER_PORT
+export BH_SERVER_HOST
+# ===== [修改 1 结束] =====
+
+echo "======================================"
+echo "Baihu 启动与恢复"
+echo "监听端口：${BAIHU_PORT}"
+echo "======================================"
+
 #开启白虎服务
 pm2 start "./baihu server" --name baihu
 
@@ -31,27 +34,60 @@ echo "============重置密码==============="
 # 获取登陆响应Token
 BHToken=$(
 curl -c cookies.txt -s -D - -o /dev/null \
-  'http://localhost:8052/api/v1/auth/login' \
-  -H 'content-type: application/json' \
-  --data-raw "{\"username\":\"admin\",\"password\":\"$DEFAULT_PASSWORD\"}" \
+ "http://localhost:${BAIHU_PORT}/api/v1/auth/login" \
+ -H 'content-type: application/json' \
+ --data-raw "{\"username\":\"admin\",\"password\":\"$DEFAULT_PASSWORD\"}" \
 | awk -F'[=;]' '/Set-Cookie: BHToken=/{print $2}'
 )
 
 sleep 1
 
 RESET_RESPONSE=$(
-  curl -b cookies.txt 'http://localhost:8052/api/v1/settings/password' \
-  -H 'content-type: application/json' \
-  --data-raw "{\"old_password\":\"$DEFAULT_PASSWORD\",\"new_password\":\"$ADMIN_PASSWORD\"}"
+  curl -sS -b cookies.txt \
+    "http://localhost:${BAIHU_PORT}/api/v1/settings/password" \
+    -H 'content-type: application/json' \
+    --data-raw "{\"old_password\":\"$DEFAULT_PASSWORD\",\"new_password\":\"$ADMIN_PASSWORD\"}" \
+    -w '\n%{http_code}'
 )
 
+CURL_STATUS=$?
+
+HTTP_CODE=$(printf '%s\n' "$RESET_RESPONSE" | tail -n 1)
+RESPONSE_BODY=$(printf '%s\n' "$RESET_RESPONSE" | sed '$d')
+
+if [ "$CURL_STATUS" -ne 0 ] || [ "$HTTP_CODE" != "200" ]; then
+  echo "❌ 密码重置失败"
+  echo "HTTP 状态码：$HTTP_CODE"
+  echo "$RESPONSE_BODY"
+  exit 1
+fi
+
+echo "✔ 密码重置请求完成"
+echo "HTTP 状态码：$HTTP_CODE"
+echo "$RESPONSE_BODY"
+
 echo  "======================写入rclone配置========================\n"
-echo "$RCLONE_CONF" > ~/.config/rclone/rclone.conf
+
+# ===== [修改 2] 自动识别 Rclone 配置格式 =====
+
+mkdir -p ~/.config/rclone
+
+if printf '%s' "$RCLONE_CONF" | grep -qE '^[[:space:]]*\['; then
+    # 原始配置（支持多行）
+    printf '%s\n' "$RCLONE_CONF" > ~/.config/rclone/rclone.conf
+    echo "检测到原始 Rclone 配置"
+else
+    # Base64 单行编码配置
+    printf '%s' "$RCLONE_CONF" | base64 -d > ~/.config/rclone/rclone.conf
+    echo "检测到 Base64 Rclone 配置"
+fi
+
+# ===== [修改 2 结束] =====
 
 if [ -n "$RCLONE_CONF" ]; then
   echo "##########同步备份############"
   # 为了防止不存在备份目录报错直接执行创建命令，如果存在也不会受影响
-  rclone mkdir $REMOTE_FOLDER
+  # rclone mkdir $REMOTE_FOLDER
   
   # 使用 rclone ls 命令列出文件夹内容，将输出和错误分别捕获
   OUTPUT=$(rclone ls "$REMOTE_FOLDER" 2>&1)
@@ -66,7 +102,7 @@ if [ -n "$RCLONE_CONF" ]; then
       echo "初次安装"
     else
       #echo "文件夹不为空"
-      # rclone sync $REMOTE_FOLDER /app --exclude="/baihu" --exclude "/docker-entrypoint.sh"
+      #echo "rclone sync $REMOTE_FOLDER /app --exclude="/baihu" --exclude "/docker-entrypoint.sh"
       mkdir /app/backup_tmp
       # 找最新的文件名
       latest_file=$(rclone lsjson $REMOTE_FOLDER | jq -r 'sort_by(.ModTime) | last | .Path')
@@ -87,8 +123,9 @@ if [ -n "$RCLONE_CONF" ]; then
     echo "错误：$OUTPUT"
   fi
 else
-    echo "没有检测到Rclone配置信息"
+  echo "没有检测到Rclone配置信息"
 fi
 
-tail -f /dev/null
+echo "Baihu  successful 🎉"
 
+tail -f /dev/null
